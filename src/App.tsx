@@ -1,5 +1,5 @@
 import { Util } from 'pdfjs-dist';
-import { FileUp, FolderOpen, ShieldCheck } from 'lucide-react';
+import { FileUp, FolderOpen, ShieldCheck, ZoomIn, ZoomOut } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DocumentInfoModal } from './components/DocumentInfoModal';
 import { MobileBottomBar } from './components/MobileBottomBar';
@@ -26,6 +26,19 @@ import {
 
 const PREF_THEME_KEY = 'acropure-dark-mode';
 const PREF_PAPER_KEY = 'acropure-paper-tone';
+
+interface NativePdfBridge {
+  consumePendingPdf?: () => string | null;
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
 
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -79,6 +92,18 @@ export default function App() {
     scrollLeft: number;
     scrollTop: number;
   } | null>(null);
+  const pinchRef = useRef<{
+    active: boolean;
+    startDist: number;
+    startZoom: number;
+    ratio: number;
+    midX: number;
+    midY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+  } | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const [pinchScalePreview, setPinchScalePreview] = useState<number | null>(null);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? null,
@@ -175,8 +200,8 @@ export default function App() {
           outline: briefDoc.outline,
           metadata: briefDoc.metadata,
         };
-        setTabs([tab1, tab2]);
-        setActiveTabId(tab1.id);
+        setTabs((prev) => (prev.length > 0 ? prev : [tab1, tab2]));
+        setActiveTabId((prev) => prev ?? tab1.id);
       } catch (err) {
         if (mounted) {
           setLoadError(
@@ -192,6 +217,68 @@ export default function App() {
       mounted = false;
     };
   }, []);
+
+  // Handle PDFs opened directly from the OS via PWA File Handling API
+  useEffect(() => {
+    const launchQueue = (
+      window as unknown as {
+        launchQueue?: {
+          setConsumer: (
+            cb: (params: { files: Array<{ getFile: () => Promise<File> }> }) => void,
+          ) => void;
+        };
+      }
+    ).launchQueue;
+
+    if (!launchQueue) return;
+
+    launchQueue.setConsumer(async (launchParams) => {
+      if (!launchParams.files || launchParams.files.length === 0) return;
+      for (const handle of launchParams.files) {
+        try {
+          const file = await handle.getFile();
+          const buffer = await file.arrayBuffer();
+          await openPdfFromBytes(new Uint8Array(buffer), file.name);
+        } catch (err) {
+          setLoadError(
+            err instanceof Error
+              ? `Could not open launched PDF: ${err.message}`
+              : 'Could not open launched PDF.',
+          );
+        }
+      }
+    });
+  }, [openPdfFromBytes]);
+
+  // Handle PDFs opened via Android "Open with -> AcroPure" (Capacitor MainActivity bridge)
+  useEffect(() => {
+    const readNativePendingPdf = async () => {
+      const bridge = (window as unknown as { AcroPureAndroid?: NativePdfBridge })
+        .AcroPureAndroid;
+      if (!bridge?.consumePendingPdf) return;
+      const raw = bridge.consumePendingPdf();
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw) as { name?: string; base64?: string };
+        if (!parsed.base64) return;
+        const bytes = base64ToUint8Array(parsed.base64);
+        await openPdfFromBytes(bytes, parsed.name || 'Document.pdf');
+      } catch (err) {
+        setLoadError(
+          err instanceof Error
+            ? `Could not open Android PDF: ${err.message}`
+            : 'Could not open Android PDF.',
+        );
+      }
+    };
+
+    readNativePendingPdf();
+    const onNativePdf = () => {
+      void readNativePendingPdf();
+    };
+    window.addEventListener('acropure-native-pdf', onNativePdf);
+    return () => window.removeEventListener('acropure-native-pdf', onNativePdf);
+  }, [openPdfFromBytes]);
 
   const updateActiveTab = useCallback(
     (updater: (tab: OpenDocumentTab) => OpenDocumentTab) => {
@@ -720,6 +807,96 @@ export default function App() {
           onMouseLeave={() => {
             if (handPanRef.current) handPanRef.current.active = false;
           }}
+          onTouchStart={(e) => {
+            if (!activeTab || !viewportRef.current) return;
+            if (e.touches.length === 2) {
+              const t1 = e.touches[0];
+              const t2 = e.touches[1];
+              const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+              const rect = viewportRef.current.getBoundingClientRect();
+              pinchRef.current = {
+                active: true,
+                startDist: Math.max(10, dist),
+                startZoom: activeTab.zoom,
+                ratio: 1,
+                midX: (t1.clientX + t2.clientX) / 2 - rect.left,
+                midY: (t1.clientY + t2.clientY) / 2 - rect.top,
+                startScrollLeft: viewportRef.current.scrollLeft,
+                startScrollTop: viewportRef.current.scrollTop,
+              };
+              setPinchScalePreview(1);
+            } else if (
+              e.touches.length === 1 &&
+              (activeTool === 'select' || activeTool === 'hand')
+            ) {
+              const now = Date.now();
+              const touch = e.touches[0];
+              const prev = lastTapRef.current;
+              if (
+                prev &&
+                now - prev.time < 280 &&
+                Math.hypot(touch.clientX - prev.x, touch.clientY - prev.y) < 32
+              ) {
+                lastTapRef.current = null;
+                if (activeTab.zoomMode === 'fit-width' || activeTab.zoom < 1.2) {
+                  updateActiveTab((t) => ({
+                    ...t,
+                    zoomMode: 'custom',
+                    zoom: Math.min(2.5, +(t.zoom * 1.65).toFixed(2)),
+                  }));
+                } else {
+                  computeFitZoom(activeTab, 'fit-width').then((fitted) => {
+                    updateActiveTab((t) => ({
+                      ...t,
+                      zoomMode: 'fit-width',
+                      zoom: fitted,
+                    }));
+                  });
+                }
+              } else {
+                lastTapRef.current = { time: now, x: touch.clientX, y: touch.clientY };
+              }
+            }
+          }}
+          onTouchMove={(e) => {
+            if (!pinchRef.current?.active || e.touches.length !== 2) return;
+            e.preventDefault();
+            const t1 = e.touches[0];
+            const t2 = e.touches[1];
+            const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+            const rawRatio = dist / pinchRef.current.startDist;
+            const minRatio = 0.35 / pinchRef.current.startZoom;
+            const maxRatio = 3.5 / pinchRef.current.startZoom;
+            const clampedRatio = Math.max(minRatio, Math.min(maxRatio, rawRatio));
+            pinchRef.current.ratio = clampedRatio;
+            setPinchScalePreview(clampedRatio);
+          }}
+          onTouchEnd={(e) => {
+            if (!pinchRef.current?.active) return;
+            if (e.touches.length < 2) {
+              const p = pinchRef.current;
+              pinchRef.current = null;
+              setPinchScalePreview(null);
+              const nextZoom = Math.max(
+                0.35,
+                Math.min(3.5, +(p.startZoom * p.ratio).toFixed(2)),
+              );
+              if (Math.abs(nextZoom - p.startZoom) > 0.02) {
+                updateActiveTab((t) => ({
+                  ...t,
+                  zoomMode: 'custom',
+                  zoom: nextZoom,
+                }));
+                requestAnimationFrame(() => {
+                  if (!viewportRef.current) return;
+                  viewportRef.current.scrollLeft =
+                    (p.startScrollLeft + p.midX) * p.ratio - p.midX;
+                  viewportRef.current.scrollTop =
+                    (p.startScrollTop + p.midY) * p.ratio - p.midY;
+                });
+              }
+            }
+          }}
           className="reader-scroll relative flex-1 overflow-auto p-2.5 md:p-6"
         >
           {activeTab && searchOpen && (
@@ -747,7 +924,17 @@ export default function App() {
               </div>
             </div>
           ) : activeTab ? (
-            <div className="mx-auto flex flex-col items-center gap-5 pb-10">
+            <div
+              style={
+                pinchScalePreview !== null
+                  ? {
+                      transform: `scale(${pinchScalePreview})`,
+                      transformOrigin: 'top center',
+                    }
+                  : undefined
+              }
+              className="mx-auto flex w-max min-w-full flex-col items-center gap-5 pb-14"
+            >
               {visiblePages.map((pageNum) => (
                 <PdfPageView
                   key={`${activeTab.id}-p${pageNum}`}
@@ -833,6 +1020,40 @@ export default function App() {
             </div>
           )}
         </main>
+
+        {/* Quick one-tap Zoom buttons on mobile above the bottom bar */}
+        {activeTab && (
+          <div className="no-print fixed bottom-16 right-3 z-20 flex flex-col gap-1.5 md:hidden">
+            <button
+              type="button"
+              onClick={() =>
+                updateActiveTab((t) => ({
+                  ...t,
+                  zoomMode: 'custom',
+                  zoom: Math.min(3.5, +(t.zoom + 0.25).toFixed(2)),
+                }))
+              }
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200 bg-white/95 text-zinc-800 shadow-md backdrop-blur-sm active:scale-95 dark:border-zinc-700 dark:bg-[#16181D]/95 dark:text-zinc-100"
+              aria-label="Zoom in"
+            >
+              <ZoomIn className="h-4.5 w-4.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                updateActiveTab((t) => ({
+                  ...t,
+                  zoomMode: 'custom',
+                  zoom: Math.max(0.35, +(t.zoom - 0.25).toFixed(2)),
+                }))
+              }
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200 bg-white/95 text-zinc-800 shadow-md backdrop-blur-sm active:scale-95 dark:border-zinc-700 dark:bg-[#16181D]/95 dark:text-zinc-100"
+              aria-label="Zoom out"
+            >
+              <ZoomOut className="h-4.5 w-4.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       {activeTab && (

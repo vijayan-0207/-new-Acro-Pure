@@ -62,3 +62,14 @@ npm run dev
 npm run build
 npm run lint
 ```
+
+## Android APK Build (Capacitor)
+
+```bash
+npm install --legacy-peer-deps
+npm run build
+npx cap sync
+```
+
+Open the `android/` folder in Android Studio, replace `ic_launcher` with `public/pwa-512x512.png` via **Image Asset Studio** if needed, and run **Build → Generate App Bundles or APKs → Generate APKs**.
+

@@ -7,6 +7,7 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
@@ -41,6 +42,14 @@ export default defineConfig(() => {
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
+            },
+          ],
+          file_handlers: [
+            {
+              action: '/',
+              accept: {
+                'application/pdf': ['.pdf'],
+              },
             },
           ],
         },
