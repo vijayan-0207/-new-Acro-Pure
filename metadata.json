@@ -1,0 +1,6 @@
+{
+  "name": "AcroPure PDF Reader",
+  "description": "Fast, distraction-free PDF reader and annotator with zero ads, native text selection, search, and PDF export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
